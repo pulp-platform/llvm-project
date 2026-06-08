@@ -47,7 +47,7 @@ HeroHostToolChain::HeroHostToolChain(const Driver &D, const llvm::Triple &Triple
   // Fix cross compilation when not specifying --sysroot. Search in
   // <target-triple>/sysroot/usr/lib for libraries
   if (getDriver().SysRoot.empty() && GCCInstallation.isValid()) {
-    SmallString<128> SrDir(D.Dir); // = [...]/instal/bin
+    SmallString<128> SrDir(D.Dir); // = [...]/install/bin
     llvm::sys::path::append(SrDir, "../" + GCCInstallation.getTriple().str() + "/sysroot/usr/lib");
     getFilePaths().push_back(SrDir.str().str());
   }
@@ -70,7 +70,7 @@ void HeroHostToolChain::addClangTargetOptions(
   // <target-triple>/sysroot/usr/include for headers
   const Driver &D = getDriver();
   if (D.SysRoot.empty() && GCCInstallation.isValid()) {
-    SmallString<128> SrDir(D.Dir); // = [...]/instal/bin
+    SmallString<128> SrDir(D.Dir); // = [...]/install/bin
     llvm::sys::path::append(SrDir, "../" + GCCInstallation.getTriple().str() + "/sysroot/usr/include");
     addSystemInclude(DriverArgs, CC1Args, SrDir.str());
   }
