@@ -10486,6 +10486,7 @@ void CGOpenMPRuntime::emitTargetCall(
           MapTypesArray,
           MapNamesArray,
           InputInfo.MappersArray.getPointer(),
+          STNowaitValue,
           NumTeams,
           NumThreads};
       if (HasNowait) {
