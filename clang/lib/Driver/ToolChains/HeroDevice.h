@@ -45,6 +45,7 @@ public:
 
   llvm::SmallVector<std::string, 1> hero_sysroot;
   llvm::SmallVector<std::string, 1> hero_march;
+  llvm::SmallVector<std::string, 1> hero_mabi;
   llvm::SmallVector<std::string, 2> hero_D;
   llvm::SmallVector<std::string, 2> hero_I;
   int HeroDeviceType;

@@ -44,6 +44,7 @@ HeroDeviceToolChain::HeroDeviceToolChain(const Driver &D,
     // Get hero params
     HeroDeviceToolChain::getHeroParam(hero_sysroot, Args, options::OPT_hero0_sysroot_EQ, HeroDeviceType, false, true);
     HeroDeviceToolChain::getHeroParam(hero_march, Args, options::OPT_hero0_march_EQ, HeroDeviceType, false, true);
+    HeroDeviceToolChain::getHeroParam(hero_mabi, Args, options::OPT_hero0_mabi_EQ, HeroDeviceType, false, false);
     HeroDeviceToolChain::getHeroParam(hero_D, Args, options::OPT_hero0_D, HeroDeviceType, true, false);
     HeroDeviceToolChain::getHeroParam(hero_I, Args, options::OPT_hero0_I, HeroDeviceType, true, false);
 
@@ -93,11 +94,23 @@ llvm::opt::DerivedArgList *HeroDeviceToolChain::TranslateArgs(
     }
 
     // Append march
-    const OptTable &Opts = getDriver().getOpts();
-    StringRef Value = "-march=";
-    Arg *march = new Arg(Opts.getOption(options::OPT_march_EQ), Value,
-                       Args.getBaseArgs().MakeIndex(Value), hero_march.back().c_str());
-    DAL->append(march);
+    {
+        const OptTable &Opts = getDriver().getOpts();
+        StringRef Value = "-march=";
+        Arg *march = new Arg(Opts.getOption(options::OPT_march_EQ), Value,
+                Args.getBaseArgs().MakeIndex(Value), hero_march.back().c_str());
+        DAL->append(march);
+    }
+
+    if (hero_mabi.size() > 0)
+    {
+        // Append mabi
+        const OptTable &Opts = getDriver().getOpts();
+        StringRef ABIValue = "-mabi=";
+        Arg *mabi = new Arg(Opts.getOption(options::OPT_mabi_EQ), ABIValue,
+                Args.getBaseArgs().MakeIndex(ABIValue), hero_mabi.back().c_str());
+        DAL->append(mabi);
+    }
 
     return DAL;
 }
