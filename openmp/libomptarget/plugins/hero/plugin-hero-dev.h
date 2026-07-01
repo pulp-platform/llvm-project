@@ -154,6 +154,7 @@ static int init_hero_device() {
 
 static int deinit_hero_device() {
   //hero_dev_munmap(NULL);
+  return 0;
 }
 
 extern "C" bool GOMP_OFFLOAD_init_device(int n __attribute__((unused))) {
