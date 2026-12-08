@@ -41,6 +41,8 @@
 #define ARG_BUF_SIZE 16
 std::vector<uint64_t> host_arg_buf;
 void *dev_arg_buf;
+// Echoed by the device in the results of a call
+static uint16_t hero_job_id;
 
 #ifdef PREM_MODE
 voteopts_t voteopts;
@@ -484,53 +486,50 @@ int32_t __tgt_rtl_run_target_team_region(int32_t device_id, void *tgt_entry_ptr,
 
   hero_add_timestamp("offload_wait",__func__,0);
 
-  hero_dev_mbox_write(hd, MBOX_DEVICE_START);
-  hero_dev_mbox_write(hd, (uint32_t)tgt_entry_ptr);
-  hero_dev_mbox_write(hd, (uint32_t)dev_arg_buf);
-  const uint32_t num_miss_handler_threads = 0;
-  hero_dev_mbox_write(hd, num_miss_handler_threads);
+  // The device calls tgt_entry_ptr with the address of the argument array
+  struct hero_offload_call_args call;
+  memset(&call, 0, sizeof(call));
+  call.job_id = hero_job_id++;
+  call.function_address = (uint32_t)(uintptr_t)tgt_entry_ptr;
+  uint64_t dev_args = (uint32_t)(uintptr_t)dev_arg_buf;
+  memcpy(call.payload, &dev_args, sizeof(dev_args));
+  call.size = sizeof(dev_args);
+  // Full only if the device is still busy with earlier calls
+  while (hero_start_call(hd, &call))
+    ;
 
-  uint32_t ret[4];
-  uint32_t perf_cycles_dev_ret[4];
-  ret[0] = 0;
-  while(ret[0] != MBOX_DEVICE_DONE) {
-    while (hero_dev_mbox_read(hd, (unsigned int *)&ret[0], 1));
-    if(ret[0] == MBOX_DEVICE_PRINT) {
-      while (hero_dev_mbox_read(hd, (unsigned int *)&ret[0], 1));
-      printf("%c", ret[0]);
-      fflush(stdout);
-    } else if (ret[0] == MBOX_DEVICE_TRAP) {
-      // hart, mepc, mcause, mtval (read one by one: multi-word reads are
-      // stored in reverse order)
-      uint32_t trap[4];
-      for (int i = 0; i < 4; i++)
-        while (hero_dev_mbox_read(hd, (unsigned int *)&trap[i], 1));
-      fflush(stdout);
-      fprintf(stderr,
-              "Libomptarget hero: device trap in %p on hart %u: mepc=0x%08x "
-              "mcause=0x%x mtval=0x%08x\n",
-              tgt_entry_ptr, trap[0], trap[1], trap[2], trap[3]);
-      hero_add_timestamp("offload_trap", __func__, 0);
-      return OFFLOAD_FAIL;
-    }
+  // Prints device output and traps while waiting
+  struct hero_offload_result res;
+  if (hero_wait_completion(hd, &res, 0)) {
+    fprintf(stderr, "Libomptarget hero: target region %p timed out\n",
+            tgt_entry_ptr);
+    return OFFLOAD_FAIL;
   }
-  assert(ret[0] == MBOX_DEVICE_DONE &&
-         "Software mailbox protocol failure: Expected MBOX_DEVICE_DONE.");
-  while (hero_dev_mbox_read(hd, (unsigned int *)&ret[1], 1));
+  if (res.message_tag == HERO_OFFLOAD_TRAP) {
+    fprintf(stderr,
+            "Libomptarget hero: target region %p aborted by a trap on device "
+            "core %u\n",
+            tgt_entry_ptr, res.trap.hart);
+    hero_add_timestamp("offload_trap", __func__, 0);
+    return OFFLOAD_FAIL;
+  }
+  if (res.message_tag != HERO_OFFLOAD_DONE || res.job_id != call.job_id) {
+    fprintf(stderr,
+            "Libomptarget hero: unexpected result %u for job %u (expected "
+            "done for job %u)\n",
+            res.message_tag, res.job_id, call.job_id);
+    return OFFLOAD_FAIL;
+  }
 
-  DP("Done offloading, cycles to execute kernel: %d!\n", (int)ret[1]);
-  hero_device_cycles[hero_num_device_cycles++] = (uint32_t) ret[1];
-
-  while (hero_dev_mbox_read(hd, (unsigned int *)&ret[2], 1));
-  DP("DMA wait cycles: %d\n", (int)ret[2]);
-  hero_dma_cycles[hero_num_dma_cycles++] = (uint32_t) ret[2];
-
-  while (hero_dev_mbox_read(hd, (unsigned int *)&perf_cycles_dev_ret, 4));
-  // DP("Total performance cycles: %d\n", (int)ret[3]);
-  hero_perf_cycles_dev[hero_num_perf_cycles_dev].tot = perf_cycles_dev_ret[3];
-  hero_perf_cycles_dev[hero_num_perf_cycles_dev].dma = perf_cycles_dev_ret[2];
-  hero_perf_cycles_dev[hero_num_perf_cycles_dev].issue = perf_cycles_dev_ret[1];
-  hero_perf_cycles_dev[hero_num_perf_cycles_dev].compute = perf_cycles_dev_ret[0];
+  DP("Done offloading, cycles to execute kernel: %u!\n", res.done.cycles);
+  hero_device_cycles[hero_num_device_cycles++] = res.done.cycles;
+  DP("DMA wait cycles: %u\n", res.done.dma_wait_cycles);
+  hero_dma_cycles[hero_num_dma_cycles++] = res.done.dma_wait_cycles;
+  hero_perf_cycles_dev[hero_num_perf_cycles_dev].tot = res.done.perf_tot;
+  hero_perf_cycles_dev[hero_num_perf_cycles_dev].dma = res.done.perf_dma;
+  hero_perf_cycles_dev[hero_num_perf_cycles_dev].issue = res.done.perf_issue;
+  hero_perf_cycles_dev[hero_num_perf_cycles_dev].compute =
+      res.done.perf_compute;
   hero_num_perf_cycles_dev++;
   hero_add_timestamp("offload_return",__func__,0);
 

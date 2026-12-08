@@ -168,7 +168,11 @@ extern "C" bool GOMP_OFFLOAD_init_device(int n __attribute__((unused))) {
 extern "C" bool GOMP_OFFLOAD_fini_device(int n __attribute__((unused))) {
   TRACE_FUNCTION();
 
-  hero_dev_mbox_write(hd, MBOX_DEVICE_STOP);
+  // A call to address 0 stops the device runtime
+  struct hero_offload_call_args stop;
+  memset(&stop, 0, sizeof(stop));
+  while (hero_start_call(hd, &stop))
+    ;
 
   TRACE("Waiting for EOC...");
   hero_dev_exe_wait(hd, HERO_DEV_DEFAULT_TIMEOUT);
@@ -186,29 +190,12 @@ extern "C" unsigned GOMP_OFFLOAD_version(void) { return GOMP_VERSION; }
 static void get_target_table(int &num_funcs, int &num_vars, void **&table) {
   TRACE_FUNCTION();
 
-  unsigned int nums[2];
-  hero_dev_mbox_read(hd, nums, 2);
-
-  num_funcs = nums[0];
-  num_vars = nums[1];
-
-  int table_size = num_funcs + 2 * num_vars;
-  table = new void *[table_size];
-
-  if (num_funcs) {
-    hero_dev_mbox_read(hd, (unsigned int *)&table[0], num_funcs);
-    for (int i = 0; i < num_funcs; i++) {
-      TRACE("Function %d @ %p", i, table[i]);
-    }
-  }
-
-  if (num_vars) {
-    hero_dev_mbox_read(hd, (unsigned int *)&table[num_funcs], num_vars);
-    for (int i = 0; i < num_vars; i++) {
-      TRACE("Variable %d @ %p, size = %#x", i, table[num_funcs + i * 2],
-            table[num_funcs + i * 2 + 1]);
-    }
-  }
+  // The device runtime does not send a target table: only the libomptarget
+  // plugin (rtl.cpp) is supported, which reads the image instead
+  num_funcs = 0;
+  num_vars = 0;
+  table = NULL;
+  TRACE("Target table not supported by the device runtime");
 }
 
 /* Offload TARGET_IMAGE to all available devices and fill address_table with
@@ -435,23 +422,27 @@ extern "C" void GOMP_OFFLOAD_run(int n __attribute__((unused)), void *tgt_fn,
                                  void **args __attribute__((unused))) {
   TRACE_FUNCTION();
 
-  uint32_t ret[2];
+  TRACE("tgt_fn @ %p, tgt_vars @ %p", tgt_fn, tgt_vars);
+  struct hero_offload_call_args call;
+  memset(&call, 0, sizeof(call));
+  call.function_address = (uint32_t)(uintptr_t)tgt_fn;
+  uint64_t vars = (uint32_t)(uintptr_t)tgt_vars;
+  memcpy(call.payload, &vars, sizeof(vars));
+  call.size = sizeof(vars);
+  while (hero_start_call(hd, &call))
+    ;
 
-  TRACE("tgt_fn @ %p, tgt_vars @ %p, nb_rab_miss_handlers %d", tgt_fn, tgt_vars,
-        GOMP_OFFLOAD_hero_get_nb_rab_miss_handlers());
-  hero_dev_mbox_write(hd, MBOX_DEVICE_START);
-  hero_dev_mbox_write(hd, (uint32_t)tgt_fn);
-  hero_dev_mbox_write(hd, (uint32_t)tgt_vars);
-  hero_dev_mbox_write(hd, (uint32_t)GOMP_OFFLOAD_hero_get_nb_rab_miss_handlers());
-
-  hero_dev_mbox_read(hd, (unsigned int *)&ret, 2);
-  if (MBOX_DEVICE_DONE == ret[0])
-    TRACE("Execution done");
-  else
-    TRACE("Returned %#x", ret[0]);
+  struct hero_offload_result res;
+  if (hero_wait_completion(hd, &res, 0) ||
+      res.message_tag != HERO_OFFLOAD_DONE) {
+    TRACE("Execution failed");
+    return;
+  }
+  TRACE("Execution done");
 
   if (PRINT_CYCLES_PLUGIN_HERO_DEV == 1)
-    printf("Execution time, kernel only [HERO Device cycles] = %d\n", (int)ret[1]);
+    printf("Execution time, kernel only [HERO Device cycles] = %u\n",
+           res.done.cycles);
 }
 
 void GOMP_OFFLOAD_async_run(int ord, void *tgt_fn, void *tgt_vars, void **args,
