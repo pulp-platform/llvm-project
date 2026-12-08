@@ -85,7 +85,7 @@ static int init_hero_device() {
   int err = hero_dev_mmap(hd);
   if (err)
     return err;
-  hero_dev_reset(hd, 0x1);
+  hero_dev_reset(hd);
   return hero_dev_init(hd);
 }
 
