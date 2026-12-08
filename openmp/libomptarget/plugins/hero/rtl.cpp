@@ -278,13 +278,15 @@ bool map_to_mem(__tgt_device_image *image, void **target, size_t *size) {
             (uint32_t *)((uint64_t)tgt.dev->v_addr + dev_offset);
 
         // FIXME: use of memset/memcpy lead to unaligned accesses
-        for (int i = 0; i < hdr->p_memsz / 4; ++i) {
-          *(dev_mapping + i) = (int64_t)dev_mapping + i; // 0xcafebabe;
-        }
         assert((hdr->p_filesz % 4) == 0);
-        for (int i = 0; i < hdr->p_filesz / 4; ++i) {
+        for (size_t i = 0; i < hdr->p_filesz / 4; ++i) {
           *(dev_mapping + i) =
               *(((uint32_t *)(image->ImageStart + hdr->p_offset)) + i);
+        }
+        // Zero the rest of the segment (.bss): the device runtime relies on
+        // zero-initialized globals (it was filled with an address pattern)
+        for (size_t i = hdr->p_filesz / 4; i < (hdr->p_memsz + 3) / 4; ++i) {
+          *(dev_mapping + i) = 0;
         }
         // memset(dev_mapping, 0, 0x100);
         // memcpy(dev_mapping,
@@ -497,6 +499,19 @@ int32_t __tgt_rtl_run_target_team_region(int32_t device_id, void *tgt_entry_ptr,
       while (hero_dev_mbox_read(hd, (unsigned int *)&ret[0], 1));
       printf("%c", ret[0]);
       fflush(stdout);
+    } else if (ret[0] == MBOX_DEVICE_TRAP) {
+      // hart, mepc, mcause, mtval (read one by one: multi-word reads are
+      // stored in reverse order)
+      uint32_t trap[4];
+      for (int i = 0; i < 4; i++)
+        while (hero_dev_mbox_read(hd, (unsigned int *)&trap[i], 1));
+      fflush(stdout);
+      fprintf(stderr,
+              "Libomptarget hero: device trap in %p on hart %u: mepc=0x%08x "
+              "mcause=0x%x mtval=0x%08x\n",
+              tgt_entry_ptr, trap[0], trap[1], trap[2], trap[3]);
+      hero_add_timestamp("offload_trap", __func__, 0);
+      return OFFLOAD_FAIL;
     }
   }
   assert(ret[0] == MBOX_DEVICE_DONE &&
