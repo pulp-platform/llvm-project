@@ -7,17 +7,24 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// RTL for HERO device machine
+// libomptarget RTL for HERO devices, on top of libhero.
+//
+// Two OpenMP devices share the same accelerator:
+// - 0 (HERODEV_SVM): data is shared, target pointers are host pointers
+// - 1 (HERODEV_MEMCPY): data is copied to and from the device L2
 //
 //===----------------------------------------------------------------------===//
 
 #include <cassert>
 #include <cstddef>
-#include <list>
+#include <cstdio>
+#include <cstring>
 #include <map>
-#include <stdio.h>
+#include <mutex>
 #include <string>
 #include <vector>
+
+#include <gelf.h>
 
 #ifdef PREM_MODE
 #include <prem/cmuxif.h>
@@ -29,20 +36,27 @@
 #endif
 #define DEBUG_PREFIX "Target " GETNAME(TARGET_NAME) " RTL"
 
-#include "omptarget.h"
 #include "Debug.h"
+#include "omptarget.h"
 #include "omptargetplugin.h"
-#include "plugin-hero-dev.cpp"
 
-#include "../common/elf_common/elf_common.h"
-#include <gelf.h>
+extern "C" {
+#include "libhero/host/hero_api.h"
+}
 
-// size of the argument buffer in words
-#define ARG_BUF_SIZE 16
-std::vector<uint64_t> host_arg_buf;
-void *dev_arg_buf;
+static HeroDev hero_dev;
+static HeroDev *hd = &hero_dev;
+static std::mutex init_mutex;
+static bool initialized = false;
 // Echoed by the device in the results of a call
 static uint16_t hero_job_id;
+
+// Device L2 allocations, indexed by device address
+struct L2Alloc {
+  char *host; // host virtual address
+  size_t size;
+};
+static std::map<uintptr_t, L2Alloc> l2_allocs;
 
 #ifdef PREM_MODE
 voteopts_t voteopts;
@@ -52,58 +66,28 @@ volatile channel_t *channel_virt;
 void *channel_phys;
 #endif
 
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-static int initialized = 0;
-// Fixed device ids to initialize
-#define HERODEV_SVM 0
-#define HERODEV_MEMCPY 1
-
-int32_t __tgt_rtl_is_valid_binary(__tgt_device_image *image) {
-  DP("__tgt_rtl_is_valid_binary(" DPxMOD ") = 1\n", DPxPTR(image));
-  // elf_check_machine(image, 243);
-  return 1;
-}
-
-int32_t __tgt_rtl_number_of_devices() {
-  DP("__tgt_rtl_number_of_devices() = 2\n");
-  return 2;
-}
-
-void __tgt_register_requires(int64_t flags) {
-  DP("__tgt_register_requires(%x)", flags);
-}
-
-int32_t __tgt_rtl_init_device(int32_t device_id) {
-  DP("__tgt_rtl_init_device(%d)\n", device_id);
-  if (device_id != HERODEV_SVM && device_id != HERODEV_MEMCPY) {
-    DP("HERO Device plugin should have device id %d (memcpy) or %d (svm)\n",
-       HERODEV_MEMCPY, HERODEV_SVM);
-    return OFFLOAD_FAIL;
+// Host address of a device L2 address, anywhere inside an allocation
+static char *l2_host_ptr(const void *tgt_ptr, size_t size) {
+  uintptr_t addr = (uintptr_t)tgt_ptr;
+  auto it = l2_allocs.upper_bound(addr);
+  if (it != l2_allocs.begin()) {
+    --it;
+    if (addr + size <= it->first + it->second.size)
+      return it->second.host + (addr - it->first);
   }
-  if (!initialized) {
-    if(init_hero_device() == 0)
-      initialized = true;
-    else
-      return OFFLOAD_FAIL;
-  }
-  // init hero does not return failure
-  return OFFLOAD_SUCCESS;
+  REPORT("No device allocation holds " DPxMOD " (size %zu)\n", DPxPTR(tgt_ptr),
+         size);
+  return nullptr;
 }
 
-// Optional symbol used to de-init the device
-int32_t __tgt_rtl_unregister_lib(__tgt_bin_desc *Desc) {
-  DP("__tgt_rtl_unregister_lib\n");
-  if (initialized) {
-    hero_dev_munmap(hd);
-    initialized = false;
-  }
-  return OFFLOAD_SUCCESS;
+static int init_hero_device() {
+  hero_add_timestamp("device_init", __func__, 0);
+  int err = hero_dev_mmap(hd);
+  if (err)
+    return err;
+  hero_dev_reset(hd, 0x1);
+  return hero_dev_init(hd);
 }
-
 
 bool satisfy_requested_symbols(
     __tgt_device_image *image,
@@ -315,53 +299,65 @@ bool map_to_mem(__tgt_device_image *image, void **target, size_t *size) {
   return wrote_segment;
 }
 
-bool load_and_execute_image(__tgt_device_image *image) {
-  void *image_start;
-  size_t image_size;
-  bool success = map_to_mem(image, &image_start, &image_size);
-  if (!success) {
-    return false;
-  }
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-  hero_dev_exe_start(hd);
-  return true;
+int32_t __tgt_rtl_is_valid_binary(__tgt_device_image *image) {
+  DP("__tgt_rtl_is_valid_binary(" DPxMOD ") = 1\n", DPxPTR(image));
+  // elf_check_machine(image, 243);
+  return 1;
+}
+
+int32_t __tgt_rtl_number_of_devices() { return 2; }
+
+int32_t __tgt_rtl_init_device(int32_t device_id) {
+  DP("__tgt_rtl_init_device(%d)\n", device_id);
+  if (device_id != HERODEV_SVM && device_id != HERODEV_MEMCPY)
+    return OFFLOAD_FAIL;
+
+  std::lock_guard<std::mutex> lock(init_mutex);
+  if (!initialized) {
+    if (init_hero_device())
+      return OFFLOAD_FAIL;
+    initialized = true;
+  }
+  return OFFLOAD_SUCCESS;
+}
+
+// Optional symbol used to de-init the device
+int32_t __tgt_rtl_unregister_lib(__tgt_bin_desc *Desc) {
+  DP("__tgt_rtl_unregister_lib\n");
+  if (initialized) {
+    hero_dev_munmap(hd);
+    initialized = false;
+  }
+  return OFFLOAD_SUCCESS;
 }
 
 __tgt_target_table *__tgt_rtl_load_binary(int32_t device_id,
                                           __tgt_device_image *image) {
-  // hero_add_timestamp("load_binary",__func__,0);
-  DP("__tgt_rtl_load_binary(%d, " DPxMOD ")\n", device_id, DPxPTR(image));
-
-  DP("Dev %d: load binary from " DPxMOD " image\n", device_id,
+  DP("__tgt_rtl_load_binary(%d, " DPxMOD ")\n", device_id,
      DPxPTR(image->ImageStart));
 
   std::map<std::string, __tgt_offload_entry> syms;
-  bool success = satisfy_requested_symbols(image, syms);
-  if (!success) {
+  if (!satisfy_requested_symbols(image, syms)) {
     DP("failed to satisfy requested OpenMP symbols\n");
     return NULL;
   }
 
-  success = load_and_execute_image(image);
-  if (!success) {
+  void *image_start;
+  size_t image_size;
+  if (!map_to_mem(image, &image_start, &image_size))
     return NULL;
-  }
-
-  // hero_add_timestamp("init_omp",__func__,0);
-
-  // init argument buffers
-  host_arg_buf.reserve(ARG_BUF_SIZE); // memory leak
-  if (device_id == HERODEV_MEMCPY) {
-    dev_arg_buf = __tgt_rtl_data_alloc(
-        device_id, ARG_BUF_SIZE * sizeof(uint64_t), host_arg_buf.data(), TARGET_ALLOC_DEFAULT);
-  }
+  hero_dev_exe_start(hd);
 
 #ifdef PREM_MODE
   // init channel
-  channel_virt = (void *)hero_dev_l3_malloc(hd, sizeof(channel_t), (uintptr_t *)&channel_phys);
+  channel_virt = (volatile channel_t *)hero_dev_l3_malloc(
+      hd, sizeof(channel_t), (uintptr_t *)&channel_phys);
   voteopts = init_channel(channel_virt);
 #endif
-
 
   // create target table
   __tgt_target_table *table = new __tgt_target_table(); // memory leak
@@ -369,93 +365,79 @@ __tgt_target_table *__tgt_rtl_load_binary(int32_t device_id,
       new std::vector<__tgt_offload_entry>(); // memory leak
   sym_vec->reserve(syms.size());
 
-  // for (std::map<std::string, __tgt_offload_entry>::iterator it =
-  // syms.begin();
-  //     it != syms.end(); ++it)
-  //    sym_vec->push_back(it->second);
-
-  __tgt_offload_entry *HostBegin = image->EntriesBegin;
-  __tgt_offload_entry *HostEnd = image->EntriesEnd;
-  for (__tgt_offload_entry *e = HostBegin; e != HostEnd; ++e) {
+  for (__tgt_offload_entry *e = image->EntriesBegin; e != image->EntriesEnd; ++e)
     sym_vec->push_back(syms[e->name]);
-  }
 
   table->EntriesBegin = &*sym_vec->begin();
   table->EntriesEnd = &*sym_vec->end();
   return table;
 }
 
-void *__tgt_rtl_data_alloc(int32_t device_id, int64_t size, void *hst_ptr, int32_t kind) {
+void *__tgt_rtl_data_alloc(int32_t device_id, int64_t size, void *hst_ptr,
+                           int32_t kind) {
   if (kind != TARGET_ALLOC_DEFAULT) {
     REPORT("Invalid target data allocation kind or requested allocator not "
            "implemented yet\n");
     return NULL;
   }
-
-  DP("__tgt_rtl_data_alloc(device_id=%d, size=%lld, hst_ptr=" DPxMOD ")\n",
+  DP("__tgt_rtl_data_alloc(device_id=%d, size=%ld, hst_ptr=" DPxMOD ")\n",
      device_id, size, DPxPTR(hst_ptr));
-  void *ptr = nullptr;
-  if (device_id == HERODEV_SVM) {
-    ptr = hst_ptr;
-  } else {
-    //char toprint[128];
-    //snprintf(toprint, 128, "alloc-%x", hst_ptr);
-    //hero_add_timestamp(toprint,__func__,0);
-    ptr = GOMP_OFFLOAD_alloc(device_id, size);
-    //snprintf(toprint, 128, "end-alloc-%x", hst_ptr);
-    //hero_add_timestamp(toprint,__func__,0);
-  }
-  return ptr;
+  if (device_id == HERODEV_SVM)
+    return hst_ptr;
+
+  uintptr_t dev_addr = 0;
+  char *host = (char *)hero_dev_l2_malloc(hd, size, &dev_addr);
+  if (!host)
+    return NULL;
+  l2_allocs[dev_addr] = {host, (size_t)size};
+  return (void *)dev_addr;
 }
 
 int32_t __tgt_rtl_data_submit(int32_t device_id, void *tgt_ptr, void *hst_ptr,
                               int64_t size) {
-  DP("__tgt_rtl_data_submit(device_id=%d, tgt_ptr=" DPxMOD ", hst_ptr=" DPxMOD
-     ", size=%lld\n",
-     device_id, DPxPTR(tgt_ptr), DPxPTR(hst_ptr), size);
   if (device_id == HERODEV_SVM) {
     assert(hst_ptr == tgt_ptr);
     return OFFLOAD_SUCCESS;
   }
-  int32_t err = GOMP_OFFLOAD_host2dev(device_id, tgt_ptr, hst_ptr, size) ? OFFLOAD_SUCCESS : OFFLOAD_FAIL;
-  return err;
+  char *dst = l2_host_ptr(tgt_ptr, size);
+  if (!dst)
+    return OFFLOAD_FAIL;
+  // Byte copy: memcpy can issue unaligned accesses to the device memory
+  const char *src = (const char *)hst_ptr;
+  for (int64_t i = 0; i < size; i++)
+    dst[i] = src[i];
+  hero_flush_range((unsigned long)dst, size);
+  return OFFLOAD_SUCCESS;
 }
 
 int32_t __tgt_rtl_data_retrieve(int32_t device_id, void *hst_ptr, void *tgt_ptr,
                                 int64_t size) {
-  //DP("__tgt_rtl_data_retrieve(device_id=%d, hst_ptr=" DPxMOD ", tgt_ptr=" DPxMOD
-  //   ", size=%lld\n",
-  //   device_id, DPxPTR(hst_ptr), DPxPTR(tgt_ptr), size);
-  int32_t ret;
   if (device_id == HERODEV_SVM) {
     assert(hst_ptr == tgt_ptr);
     return OFFLOAD_SUCCESS;
   }
-  char toprint[128];
-  //snprintf(toprint, 128, "retrieve-%x", hst_ptr);
-  //hero_add_timestamp(toprint,__func__,0);
-  ret = GOMP_OFFLOAD_dev2host(device_id, hst_ptr, tgt_ptr, size)
-             ? OFFLOAD_SUCCESS
-             : OFFLOAD_FAIL;
-  //snprintf(toprint, 128, "end-retrieve-%x", hst_ptr);
-  //hero_add_timestamp(toprint,__func__,0);
-  return ret;
+  const char *src = l2_host_ptr(tgt_ptr, size);
+  if (!src)
+    return OFFLOAD_FAIL;
+  hero_inval_range((unsigned long)src, size);
+  char *dst = (char *)hst_ptr;
+  for (int64_t i = 0; i < size; i++)
+    dst[i] = src[i];
+  return OFFLOAD_SUCCESS;
 }
 
 int32_t __tgt_rtl_data_delete(int32_t device_id, void *tgt_ptr) {
-  int32_t ret;
   DP("__tgt_rtl_data_delete(device_id=%d, tgt_ptr=" DPxMOD ")\n", device_id,
      DPxPTR(tgt_ptr));
-  if (device_id == HERODEV_SVM) {
+  if (device_id == HERODEV_SVM)
     return OFFLOAD_SUCCESS;
-  }
-  char toprint[128];
-  //snprintf(toprint, 128, "dealloc-%x", tgt_ptr);
-  //hero_add_timestamp(toprint,__func__,0);
-  ret = GOMP_OFFLOAD_free(device_id, tgt_ptr) ? OFFLOAD_SUCCESS : OFFLOAD_FAIL;
-  //snprintf(toprint, 128, "end-dealloc-%x", tgt_ptr);
-  //hero_add_timestamp(toprint,__func__,0);
-  return ret;
+
+  auto it = l2_allocs.find((uintptr_t)tgt_ptr);
+  if (it == l2_allocs.end())
+    return OFFLOAD_FAIL;
+  hero_dev_l2_free(hd, (uintptr_t)it->second.host, it->first);
+  l2_allocs.erase(it);
+  return OFFLOAD_SUCCESS;
 }
 
 int32_t __tgt_rtl_run_target_team_region(int32_t device_id, void *tgt_entry_ptr,
@@ -464,36 +446,33 @@ int32_t __tgt_rtl_run_target_team_region(int32_t device_id, void *tgt_entry_ptr,
                                          int32_t arg_num, int32_t team_num,
                                          int32_t thread_limit,
                                          uint64_t loop_tripcount) {
-  //hero_add_timestamp("send_args",__func__,0);
-  for (int32_t i = 0; i < arg_num; i++) {
-    if (tgt_offsets[i] != 0) {
-      fprintf(stderr, "Unimplemented: non-zero offset");
+  // The first argument is the task nowait flag, not passed to the device
+  const int32_t first_arg = 1;
+  const int32_t n_args = arg_num > first_arg ? arg_num - first_arg : 0;
+
+  if (n_args > HERO_CALL_MAX_ARGS) {
+    REPORT("Target region with %d arguments, at most %d are supported\n", n_args,
+           HERO_CALL_MAX_ARGS);
+    return OFFLOAD_FAIL;
+  }
+
+  // The arguments travel in the call itself
+  struct hero_offload_call_args call;
+  call.job_id = hero_job_id++;
+  call._padding = 0;
+  call.function_address = (uint32_t)(uintptr_t)tgt_entry_ptr;
+  call.size = n_args * sizeof(uint64_t);
+  for (int32_t i = 0; i < n_args; i++) {
+    if (tgt_offsets[first_arg + i] != 0) {
+      REPORT("Unimplemented: non-zero offset\n");
       return OFFLOAD_FAIL;
     }
+    uint64_t arg = (uint64_t)tgt_args[first_arg + i];
+    memcpy(call.payload + i * sizeof(arg), &arg, sizeof(arg));
   }
 
-  // Unpack task st_nowait
-  uint32_t st_nowait = reinterpret_cast<uint32_t>(tgt_args[0]);
+  hero_add_timestamp("offload_wait", __func__, 0);
 
-  host_arg_buf.clear();
-  for (int32_t i = 1; i < arg_num; i++) {
-    host_arg_buf.push_back((uint64_t)tgt_args[i]);
-  }
-
-  void *host_buf = host_arg_buf.data();
-  size_t size = sizeof(uint64_t) * host_arg_buf.size();
-  __tgt_rtl_data_submit(device_id, dev_arg_buf, host_buf, size);
-
-  hero_add_timestamp("offload_wait",__func__,0);
-
-  // The device calls tgt_entry_ptr with the address of the argument array
-  struct hero_offload_call_args call;
-  memset(&call, 0, sizeof(call));
-  call.job_id = hero_job_id++;
-  call.function_address = (uint32_t)(uintptr_t)tgt_entry_ptr;
-  uint64_t dev_args = (uint32_t)(uintptr_t)dev_arg_buf;
-  memcpy(call.payload, &dev_args, sizeof(dev_args));
-  call.size = sizeof(dev_args);
   // Full only if the device is still busy with earlier calls
   while (hero_start_call(hd, &call))
     ;
@@ -501,29 +480,24 @@ int32_t __tgt_rtl_run_target_team_region(int32_t device_id, void *tgt_entry_ptr,
   // Prints device output and traps while waiting
   struct hero_offload_result res;
   if (hero_wait_completion(hd, &res, 0)) {
-    fprintf(stderr, "Libomptarget hero: target region %p timed out\n",
-            tgt_entry_ptr);
+    REPORT("Target region " DPxMOD " timed out\n", DPxPTR(tgt_entry_ptr));
     return OFFLOAD_FAIL;
   }
   if (res.message_tag == HERO_OFFLOAD_TRAP) {
-    fprintf(stderr,
-            "Libomptarget hero: target region %p aborted by a trap on device "
-            "core %u\n",
-            tgt_entry_ptr, res.trap.hart);
+    REPORT("Target region " DPxMOD " aborted by a trap on device core %u\n",
+           DPxPTR(tgt_entry_ptr), res.trap.hart);
     hero_add_timestamp("offload_trap", __func__, 0);
     return OFFLOAD_FAIL;
   }
   if (res.message_tag != HERO_OFFLOAD_DONE || res.job_id != call.job_id) {
-    fprintf(stderr,
-            "Libomptarget hero: unexpected result %u for job %u (expected "
-            "done for job %u)\n",
-            res.message_tag, res.job_id, call.job_id);
+    REPORT("Unexpected result %u for job %u (expected done for job %u)\n",
+           res.message_tag, res.job_id, call.job_id);
     return OFFLOAD_FAIL;
   }
 
-  DP("Done offloading, cycles to execute kernel: %u!\n", res.done.cycles);
+  DP("Done offloading, cycles to execute kernel: %u, DMA wait: %u\n",
+     res.done.cycles, res.done.dma_wait_cycles);
   hero_device_cycles[hero_num_device_cycles++] = res.done.cycles;
-  DP("DMA wait cycles: %u\n", res.done.dma_wait_cycles);
   hero_dma_cycles[hero_num_dma_cycles++] = res.done.dma_wait_cycles;
   hero_perf_cycles_dev[hero_num_perf_cycles_dev].tot = res.done.perf_tot;
   hero_perf_cycles_dev[hero_num_perf_cycles_dev].dma = res.done.perf_dma;
@@ -531,7 +505,7 @@ int32_t __tgt_rtl_run_target_team_region(int32_t device_id, void *tgt_entry_ptr,
   hero_perf_cycles_dev[hero_num_perf_cycles_dev].compute =
       res.done.perf_compute;
   hero_num_perf_cycles_dev++;
-  hero_add_timestamp("offload_return",__func__,0);
+  hero_add_timestamp("offload_return", __func__, 0);
 
   return OFFLOAD_SUCCESS;
 }
@@ -539,13 +513,9 @@ int32_t __tgt_rtl_run_target_team_region(int32_t device_id, void *tgt_entry_ptr,
 int32_t __tgt_rtl_run_target_region(int32_t device_id, void *tgt_entry_ptr,
                                     void **tgt_args, ptrdiff_t *tgt_offsets,
                                     int32_t arg_num) {
-  DP("__tgt_rtl_run_target_region(..)\n");
-  // use one team and the default number of threads.
-  const int32_t team_num = 1;
-  const int32_t thread_limit = 0;
+  // One team and the default number of threads
   return __tgt_rtl_run_target_team_region(device_id, tgt_entry_ptr, tgt_args,
-                                          tgt_offsets, arg_num, team_num,
-                                          thread_limit, 0);
+                                          tgt_offsets, arg_num, 1, 0, 0);
 }
 
 #ifdef __cplusplus
